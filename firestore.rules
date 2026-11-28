@@ -1,0 +1,78 @@
+rules_version = '2';
+
+// 웹페이지(정적 파일)는 누구나 받을 수 있으므로, 진짜 보안 경계는 이 규칙이다.
+// 기본은 전부 거부, 아래에 명시된 것만 허용한다.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedInWithGoogle() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function me() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActive() {
+      return signedInWithGoogle()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && me().status == 'active';
+    }
+
+    function isAdmin() {
+      return isActive() && me().role == 'admin';
+    }
+
+    function validProfileFields(d) {
+      return d.displayName is string && d.displayName.size() <= 100
+        && (d.photoURL == null || (d.photoURL is string && d.photoURL.size() <= 2048));
+    }
+
+    match /users/{uid} {
+      allow read: if signedInWithGoogle() && (request.auth.uid == uid || isAdmin());
+
+      // 첫 로그인: 본인 문서를 '승인 대기 / 일반 사용자'로만 만들 수 있다.
+      allow create: if signedInWithGoogle()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['email', 'displayName', 'photoURL', 'role', 'status', 'createdAt', 'lastLoginAt'])
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == 'user'
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastLoginAt == request.time
+        && validProfileFields(request.resource.data);
+
+      // 본인: 이름/사진/최근 로그인 시각만 갱신 가능 (role, status 는 절대 못 바꿈)
+      allow update: if signedInWithGoogle()
+        && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName', 'photoURL', 'lastLoginAt'])
+        && request.resource.data.lastLoginAt == request.time
+        && validProfileFields(request.resource.data);
+
+      // 관리자: 다른 사람의 role / status 만 변경 가능 (본인 권한은 변경 불가 → 실수로 잠기는 것 방지)
+      allow update: if isAdmin()
+        && request.auth.uid != uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'status', 'updatedAt', 'updatedBy'])
+        && request.resource.data.role in ['user', 'admin']
+        && request.resource.data.status in ['pending', 'active', 'blocked']
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.updatedBy == request.auth.uid;
+
+      allow delete: if false;
+
+      // 사용자별 도구 설정 (예: 환율 계산기 템플릿) — 승인된 본인만
+      match /settings/{settingId} {
+        allow read: if isActive() && request.auth.uid == uid;
+        allow write: if isActive()
+          && request.auth.uid == uid
+          && settingId in ['fx']
+          && request.resource.data.keys().hasOnly(['base', 'items', 'updatedAt'])
+          && request.resource.data.base is string && request.resource.data.base.size() == 3
+          && request.resource.data.items is list && request.resource.data.items.size() <= 120
+          && request.resource.data.updatedAt == request.time;
+      }
+    }
+  }
+}
